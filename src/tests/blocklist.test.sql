@@ -182,5 +182,70 @@ BEGIN
     RAISE NOTICE '  PASSED';
   END;
 
+  RAISE NOTICE 'specific isBlockedId scenarios';
+
+  RAISE NOTICE 'id or word less than 3 chars should match exactly: ''hey'' must not regenerate [100] -> 86u';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('hey');
+  IF sqids.encode(array[100]) = '86u' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[100]);
+  END IF;
+
+  RAISE NOTICE 'id or word less than 3 chars should match exactly: ''86u'' regenerates [100]';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('86u');
+  IF sqids.encode(array[100]) = 'sec' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[100]);
+  END IF;
+
+  RAISE NOTICE 'id or word less than 3 chars should match exactly: ''vFo'' must not regenerate [1000000] -> gMvFo';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('vFo');
+  IF sqids.encode(array[1000000]) = 'gMvFo' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[1000000]);
+  END IF;
+
+  RAISE NOTICE 'word with ints should match id at the beginning';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('lP3i');
+  IF sqids.encode(array[100, 202, 303, 404]) = 'oDqljxrokxRt' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[100, 202, 303, 404]);
+  END IF;
+
+  RAISE NOTICE 'word with ints should match id at the end';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('1HkYs');
+  IF sqids.encode(array[100, 202, 303, 404]) = 'oDqljxrokxRt' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[100, 202, 303, 404]);
+  END IF;
+
+  RAISE NOTICE 'word with ints should *not* match id in the middle';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('0hfxX');
+  IF sqids.encode(array[101, 202, 303, 404, 505, 606, 707]) = '862REt0hfxXVdsLG8vGWD' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[101, 202, 303, 404, 505, 606, 707]);
+  END IF;
+
+  RAISE NOTICE 'word *without* ints should match id in the middle';
+  DELETE FROM sqids.blocklist;
+  INSERT INTO sqids.blocklist (str) VALUES ('hfxX');
+  IF sqids.encode(array[101, 202, 303, 404, 505, 606, 707]) = 'seu8n1jO9C4KQQDxdOxsK' THEN
+    RAISE NOTICE '  PASSED';
+  ELSE
+    RAISE NOTICE '  FAILED; got %', sqids.encode(array[101, 202, 303, 404, 505, 606, 707]);
+  END IF;
+
 END
 $$ LANGUAGE plpgsql;

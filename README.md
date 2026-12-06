@@ -32,7 +32,9 @@ Not good for:
 > **Note**
 > 🚧 The `src/install.sql` file is idempotent but destructive. It will `DROP SCHEMA sqids` so be sure you aren't using a schema with that name!
 
-The blocklist is stored in a table. `sqids.encode` reads that table, so Postgres treats it as STABLE. If you need it to somehow be dynamic per-call, you can likely use transactions, but I have not tested it.
+The blocklist is stored in a table. `sqids.encode` reads that table, so Postgres treats it as STABLE. A trigger compiles the table into `sqids.blocklist_compiled` after every statement that changes it, so edit `sqids.blocklist` as usual, but load a big list in one statement rather than row by row (each statement recompiles the whole list), and keep transactions that edit it short (edits are serialized). `sqids.encode` no longer needs SELECT on `sqids.blocklist`. With logical replication, the subscriber recompiles after the initial sync, but replicated INSERT, UPDATE and DELETE do not fire statement triggers: recompile on the subscriber after those with `UPDATE sqids.blocklist SET str = str WHERE FALSE;` (needs SELECT and UPDATE on the table), and do not replicate `sqids.blocklist_compiled` itself (leave it out of a `FOR ALL TABLES` publication). A subscriber set up with `install.sql` already has the default rows, so empty `sqids.blocklist` before the initial sync, or subscribe with `copy_data = false`. If you need it to somehow be dynamic per-call, you can likely use transactions, but I have not tested it.
+
+Blocklist matching follows the [Sqids spec](https://github.com/sqids/sqids-spec): words are lowercased (ASCII letters only, whatever the database locale, since alphabets are ASCII), words shorter than 3 characters are ignored, words with digits only block an ID that starts or ends with them, other words block an ID that contains them, and IDs of 3 characters or fewer are only blocked by an exact match. (Before v0.4, words with digits blocked IDs anywhere and 1–2 character words still counted, so a few IDs differ from v0.3. Decoding is unaffected.)
 
 `sqids.encodeImmutable` does not read `sqids.blocklist`, which is why it can be used in generated columns. With three arguments it applies the compiled-in default blocklist. Pass a `TEXT[]` as the fourth argument for a static custom list:
 
@@ -46,7 +48,7 @@ Numbers must be non-negative. Negative values and NULL elements raise an excepti
 
 ### Compatibility
 
-Written & tested on Postgres 15.6. The functions used are pretty simple - it will likely work on 9+ (definitely not earlier). Be sure to install & run tests!
+Tested on Postgres 13 and 15. It needs at least 9.5 (jsonb, `ON CONFLICT`), and generated columns need 12. Be sure to install & run tests!
 
 ### Installation
 
@@ -107,6 +109,54 @@ external_id text GENERATED ALWAYS AS (
 ) STORED
 ```
 
+### Fast path: prepare once
+
+Most of the work in an encode is setup: validating and shuffling the alphabet, compiling the blocklist, and shuffling the alphabet again for every extra number and for padding. `sqids.prepare` does all of that once and returns a `sqids.prepared` value to pass to `sqids.encode` and `sqids.decode`:
+
+```sql
+select sqids.encode(array[1, 2, 3], sqids.prepare('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 8)); -- SXNZKLZI
+select sqids.decode('SXNZKLZI', sqids.prepare('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 8)); -- {1,2,3}
+```
+
+`sqids.prepare(alphabet, minLength, blocklist)` defaults to the default alphabet, 0, and the compiled-in default blocklist. Pass a `TEXT[]` for a custom list, or NULL for none. It does not read `sqids.blocklist`.
+
+`prepare` takes a few milliseconds, so call it with constant arguments: Postgres then evaluates it once when it plans the statement, and a plpgsql function keeps that plan for the whole session. An ID generator like this one prepares once per connection:
+
+```sql
+CREATE FUNCTION generate_id() RETURNS TEXT AS $$
+BEGIN
+  RETURN sqids.encode(array[trunc(random() * 10000)::BIGINT, nextval('my_sequence')], sqids.prepare('S68RJ4EL7MNCZQFPG3A95YKHWXUITD02BV1', 8));
+END;
+$$ LANGUAGE plpgsql;
+```
+
+Where not to use `prepare`:
+
+- Generated columns and expression indexes. `sqids.encode(..., sqids.prepare(...))` is IMMUTABLE and works there, but Postgres plans a generated column's expression for every INSERT statement, so `prepare` runs every time. Use `encodeImmutable` there: with the default blocklist it is cheap to plan. A custom `TEXT[]` list is compiled whenever the statement is planned, about 0.6 ms per 560 words, so keep custom lists for generated columns short.
+- Statements that run once each, such as single-row INSERTs sent as plain SQL. Each one pays for `prepare` again. A prepared statement with parameters also runs it for each of its first five executions, until Postgres switches to a generic plan.
+- Storing a `sqids.prepared` value in a table and reading it back. A stored value is compressed and is decompressed on every use, which makes encode about 15 times slower. Call `prepare` with constant arguments instead.
+- In plpgsql, assign it with `cfg := sqids.prepare(...)` or `SELECT * INTO cfg FROM sqids.prepare(...)`. `SELECT sqids.prepare(...) INTO cfg` puts the whole value into the first field, and encode then raises an error.
+- An alphabet or blocklist that changes per row: then it runs per row. `encode` and `encodeImmutable` are the better choice there.
+
+### Performance
+
+Microseconds per ID for `array[1, 0..9999, sequence]` with a 35-character alphabet, minLength 8 and the default blocklist (best of 3 runs on one machine):
+
+| | Postgres 15 | Postgres 13 |
+| --- | ---: | ---: |
+| v0.3 `encode` | 290 | 372 |
+| v0.3 `encodeImmutable` | 263 | 307 |
+| `encode(numbers, alphabet, 8)` | 43 | 65 |
+| `encodeImmutable(numbers, alphabet, 8)` | 35 | 45 |
+| `encode(numbers, prepare(alphabet, 8))` | 6.5 | 7.6 |
+| v0.3 `decode` | 77 | 114 |
+| `decode(id, alphabet)` | 61 | 75 |
+| `decode(id, prepare(alphabet, 8))` | 4.6 | 5.2 |
+
+With `prepare` or `encodeImmutable` and a constant list, a blocklist costs the same per ID whatever its size: with a 100,000-word list, a prepared encode takes about 6–11 µs (v0.3: about 53 ms). The table-backed `encode` copies the compiled list on every call, so its cost grows with the list: about 40 µs per ID with the default list, about 4 ms with 100,000 words. Compiling a list takes about 0.6 ms per 560 words (about 0.2 s for 100,000), so a list that changes per row is slower than in v0.3 for long lists: `encodeImmutable` with a different 560-word list on every row takes about 0.7 ms per ID (v0.3: 0.25 ms).
+
+Very long IDs are slower than in v0.3: the blocklist check is quadratic in the ID's length. Up to the spec's minLength limit of 255 the new code is faster, but at minLength 5,000 an ID takes about 50 ms (v0.3: 11 ms).
+
 ## 🧪 Testing
 
 Run the sql files in tests dir to install.
@@ -119,6 +169,7 @@ select sqids.blocklist_test();
 select sqids.encoding_test();
 select sqids.minlength_test();
 select sqids.immutable_test();
+select sqids.prepared_test();
 ```
 
 ## 📝 License
