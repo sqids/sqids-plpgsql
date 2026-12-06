@@ -123,12 +123,12 @@ BEGIN
   CREATE TABLE sqids.immutable_gen_custom_test (
     id integer PRIMARY KEY,
     external_id text GENERATED ALWAYS AS (
-      sqids.encodeImmutable(ARRAY[id]::BIGINT[], 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 0, ARRAY['Uk']::TEXT[])
+      sqids.encodeImmutable(ARRAY[id, id + 1, id + 2]::BIGINT[], 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 0, ARRAY['86Rf07']::TEXT[])
     ) STORED
   );
   INSERT INTO sqids.immutable_gen_custom_test(id) VALUES (1);
   SELECT external_id INTO ext FROM sqids.immutable_gen_custom_test WHERE id = 1;
-  IF ext <> 'Uk' AND sqids.decode(ext) = ARRAY[1]::BIGINT[] THEN
+  IF ext <> '86Rf07' AND sqids.decode(ext) = ARRAY[1, 2, 3]::BIGINT[] THEN
     RAISE NOTICE '  PASSED';
   ELSE
     RAISE NOTICE '  FAILED; generated=%', ext;
